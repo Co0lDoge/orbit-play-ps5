@@ -1,0 +1,108 @@
+name: Build Windows x64 (Xbox Vibration + Impulse Triggers)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run trigger rumble & WGI unit tests
+        working-directory: src/app
+        run: python -m unittest tests/test_trigger_rumble.py -v
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          architecture: "x64"
+
+      - name: Cache vcpkg & native build downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\vcpkg
+            src\.cache
+          key: orbit-play-win-x64-${{ hashFiles('src/app/locks/engine.json', 'src/app/patches/**') }}
+          restore-keys: |
+            orbit-play-win-x64-
+
+      - name: Download prebuilt PS5 helper ELF & Orbit Link node from upstream v0.8.1
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src\ps5\build", "src\link\dist\node\windows-x64" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/saawant12/orbit-play-ps5/releases/download/v0.8.1/orbit-play-0.8.1-ps5.elf" -OutFile "src\ps5\build\orbit-play.elf" -UseBasicParsing
+          Invoke-WebRequest -Uri "https://github.com/saawant12/orbit-play-ps5/releases/download/v0.8.1/OrbitPlay-0.8.1-windows-x64.zip" -OutFile "$env:TEMP\orbit-upstream.zip" -UseBasicParsing
+          Expand-Archive -Path "$env:TEMP\orbit-upstream.zip" -DestinationPath "$env:TEMP\orbit-upstream" -Force
+          $node = Get-ChildItem -Path "$env:TEMP\orbit-upstream" -Recurse -Filter "orbit-link-node.exe" | Select-Object -First 1
+          if (-not $node) { throw "orbit-link-node.exe not found in upstream zip" }
+          Copy-Item $node.FullName "src\link\dist\node\windows-x64\orbit-link-node.exe" -Force
+          Remove-Item -Recurse -Force "$env:TEMP\orbit-upstream", "$env:TEMP\orbit-upstream.zip"
+
+      - name: Ensure vcpkg is available
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\vcpkg\.git")) {
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git C:\vcpkg
+            C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          }
+          echo "VCPKG_ROOT=C:\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build Windows x64 package
+        shell: pwsh
+        env:
+          SDL_DISABLE_METADATA: "1"
+          ORBIT_PLAY_JOBS: "4"
+          PIP_DEFAULT_TIMEOUT: "120"
+        run: |
+          $root = (Resolve-Path "src").Path
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2]) }
+          }
+          $env:VCPKG_ROOT = "C:\vcpkg"
+          $venv = Join-Path $root ".cache\venv-windows-x64"
+          if (-not (Test-Path "$venv\Scripts\python.exe")) {
+            python -m venv $venv
+          }
+          $py = "$venv\Scripts\python.exe"
+          & $py -m pip install --upgrade pip
+          & $py -m pip install -r "$root\app\requirements.txt" -r "$root\app\requirements-build.txt"
+          Push-Location "$root\app"
+          & $py tools\setup-controller.py
+          if ($LASTEXITCODE) { throw "setup-controller.py failed" }
+          Pop-Location
+          & $py "$root\app\tools\setup-engine.py"
+          if ($LASTEXITCODE) { throw "setup-engine.py failed" }
+          $env:ORBIT_PLAY_LINK_NODE = Join-Path $root "link\dist\node\windows-x64\orbit-link-node.exe"
+          Push-Location "$root\app"
+          & $py -m unittest tests/test_trigger_rumble.py -v
+          if ($LASTEXITCODE) { throw "test_trigger_rumble.py failed" }
+          & $py tools\package.py --helper "$root\ps5\build\orbit-play.elf" --installer
+          if ($LASTEXITCODE) { throw "package.py failed" }
+          Pop-Location
+
+      - name: Upload Windows x64 build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrbitPlay-windows-x64-xbox-vibration
+          path: src/dist/windows-x64/**
