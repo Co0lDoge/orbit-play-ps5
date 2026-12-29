@@ -107,7 +107,6 @@ jobs:
           SDL_DISABLE_METADATA: "1"
           ORBIT_PLAY_JOBS: "4"
           PIP_DEFAULT_TIMEOUT: "120"
-          _CL_: "/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
         run: |
           $root = (Resolve-Path "src").Path
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -136,6 +135,15 @@ jobs:
           & $py tools\package.py --helper "$root\ps5\build\orbit-play.elf" --installer
           if ($LASTEXITCODE) { throw "package.py failed" }
           Pop-Location
+
+      - name: Save vcpkg & cache even on failure
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\vcpkg
+            src\.cache
+          key: orbit-play-win-x64-${{ hashFiles('src/app/locks/engine.json', 'src/app/patches/**') }}-${{ github.run_id }}
 
       - name: Upload Windows x64 build artifacts
         uses: actions/upload-artifact@v4
